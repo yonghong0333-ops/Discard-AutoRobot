@@ -1,5 +1,5 @@
 const path = require('path');
-const { Client, GatewayIntentBits, Events } = require('discord.js');
+const { Client, GatewayIntentBits, Events, MessageFlags } = require('discord.js');
 const {
   joinVoiceChannel, getVoiceConnection, createAudioPlayer, createAudioResource,
   AudioPlayerStatus, VoiceConnectionStatus, NoSubscriberBehavior,
@@ -46,10 +46,11 @@ setInterval(() => {
 }, TICK_MS);
 
 function ring() {
-  if (player.state.status !== AudioPlayerStatus.Idle) return;
+  if (player.state.status !== AudioPlayerStatus.Idle) return false;
   current = createAudioResource(BELL, { inlineVolume: true });
   current.volume.setVolume(volume);
   player.play(current);
+  return true;
 }
 
 async function stay() {
@@ -79,7 +80,7 @@ async function stay() {
     });
     connection.once(VoiceConnectionStatus.Ready, () => {
       console.log('已進入語音頻道');
-      if (!tested) { tested = true; ring(); }
+      if (!tested) { tested = true; if (inHours(Date.now())) ring(); }
     });
   } catch (e) {
     console.log('錯誤:', e.message);
@@ -98,6 +99,14 @@ function shouldRing(time) {
   return hour >= 7 && hour <= 22;          // 平日 07:00 - 22:00
 }
 
+// 現在是不是在敲鐘時段內 (開機進頻道時用)
+function inHours(now) {
+  const start = now - (now % 3600000);
+  if (!shouldRing(start)) return false;
+  // 最後一個整點過後就不補敲
+  return now - start < 60000 || shouldRing(start + 3600000);
+}
+
 function scheduleChime() {
   const wait = 3600000 - (Date.now() % 3600000);
   setTimeout(() => {
@@ -109,9 +118,35 @@ function scheduleChime() {
 
 player.on('error', (e) => console.log('播放錯誤:', e.message));
 
+// 註冊 /ring 指令 (只註冊在這個伺服器,馬上生效)
+async function setupCommand() {
+  try {
+    const channel = await client.channels.fetch(CHANNEL_ID);
+    await channel.guild.commands.create({ name: 'ring', description: '立刻敲鐘' });
+    console.log('/ring 指令已就緒');
+  } catch (e) {
+    console.log('指令註冊失敗:', e.message);
+  }
+}
+
+client.on(Events.InteractionCreate, async (interaction) => {
+  if (!interaction.isChatInputCommand() || interaction.commandName !== 'ring') return;
+  const connection = getVoiceConnection(interaction.guildId);
+  let text = '目前不在語音頻道,稍後再試';
+  if (connection?.state.status === VoiceConnectionStatus.Ready) {
+    text = ring() ? '噹!' : '鐘還在響';
+  }
+  try {
+    await interaction.reply({ content: text, flags: MessageFlags.Ephemeral });
+  } catch (e) {
+    console.log('回覆失敗:', e.message);
+  }
+});
+
 client.once(Events.ClientReady, () => {
   console.log('機器人上線:', client.user.tag);
   stay();
+  setupCommand();
   setInterval(stay, 30000);
   scheduleChime();
 });
