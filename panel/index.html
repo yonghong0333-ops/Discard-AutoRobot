@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-Hant">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AFK駐點員控制台</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#eef1f4,#15191f);--box:light-dark(#fff,#1f2630);--ink:light-dark(#17202b,#e8edf3);--line:light-dark(#c9d1da,#36404d);--a:#e5484d;--b:#3b82f6;--on:#e8b100}
+body{margin:0 auto;max-width:560px;padding:16px;background:var(--bg);color:var(--ink);font:16px/1.6 "Noto Sans TC",system-ui,sans-serif}
+h1{font-size:1.4rem;border-bottom:4px solid var(--on)}
+nav{display:flex;gap:4px}nav a{flex:1;text-align:center;padding:8px;color:inherit;text-decoration:none;border-bottom:3px solid var(--line)}nav a[aria-current]{border-color:var(--on);font-weight:700}
+button{font:inherit;padding:10px 14px;margin:4px 4px 4px 0;border:1px solid var(--line);border-radius:6px;background:var(--box);color:inherit;cursor:pointer}
+li,label{display:flex;gap:8px;align-items:center;justify-content:space-between;padding:8px 10px;margin:4px 0;background:var(--box);border-left:4px solid var(--line);list-style:none}
+ul,ol{padding:0}#msg{min-height:1.6em;font-weight:700}
+</style>
+<h1>AFK駐點員控制台</h1>
+<p id="gate"></p><button id="login">用 Discord 登入</button>
+<main id="app" hidden>
+<nav><a href="#home">總覽</a><a href="#team">分組</a><a href="#sound">音效</a><a href="#rank">排名</a></nav>
+<p id="msg" role="status"></p>
+<section id="home"><p id="song"></p><ul id="voice"></ul></section>
+<section id="team"><p>勾選顆秒裡的人。要指定隊友就選「同一隊」,沒指定則隨機。</p><div id="pick"></div>
+<button data-do="split">分組並移動</button><button data-do="gather">拉回顆秒</button></section>
+<section id="sound"><button data-do="ring">敲鐘</button><button data-do="fireworks">放煙火</button><button data-do="sound">隨機音效</button><button data-do="skip">下一首</button></section>
+<section id="rank"><h2>今日</h2><ol id="day"></ol><h2>本週</h2><ol id="week"></ol></section>
+<button id="logout">登出</button>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+<script src="config.js"></script>
+<script>
+const $ = (id) => document.getElementById(id);
+const db = supabase.createClient(CONFIG.url, CONFIG.key);
+const picks = new Map(); // id -> '' 不參加 / 'r' 隨機 / 'a' 同一隊
+const el = (tag, text) => Object.assign(document.createElement(tag), { textContent: text });
+
+function tab() {
+  const now = ['team', 'sound', 'rank'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'home';
+  document.querySelectorAll('section').forEach((s) => { s.hidden = s.id !== now; });
+  document.querySelectorAll('nav a').forEach((a) => a.toggleAttribute('aria-current', a.hash === '#' + now));
+}
+addEventListener('hashchange', tab); tab();
+
+function option(m) {
+  const row = el('label', m.name), box = document.createElement('select');
+  [['', '不參加'], ['r', '參加'], ['a', '同一隊']].forEach(([v, t]) => box.add(new Option(t, v)));
+  box.value = picks.get(m.id) || '';
+  box.onchange = () => picks.set(m.id, box.value);
+  row.append(box);
+  return row;
+}
+
+async function refresh() {
+  const { data: { session } } = await db.auth.getSession();
+  $('login').hidden = !!session;
+  const { data: row, error } = session ? await db.from('status').select().eq('id', 1).maybeSingle() : {};
+  $('app').hidden = !row;
+  if (!session) $('gate').textContent = '登入後,有「網站控制」身分組的人可以使用。';
+  else if (error) $('gate').textContent = '讀取失敗:' + error.message;
+  else if (!row) $('gate').textContent = '你沒有權限,或機器人還沒回報。';
+  else {
+    const d = row.data;
+    const off = Date.now() - Date.parse(row.updated_at) > 60000;
+    $('gate').textContent = off ? '機器人超過 1 分鐘沒回報,可能離線了。' : '';
+    $('song').textContent = d.song ? '正在播:' + d.song : '目前沒有播音樂';
+    $('voice').replaceChildren(...d.members.map((m) => el('li', `${m.name}  ${m.channel}${m.muted ? ' (靜音)' : ''}`)));
+    if (!$('pick').contains(document.activeElement)) $('pick').replaceChildren(...d.members.filter((m) => m.home).map(option));
+    for (const k of ['day', 'week']) $(k).replaceChildren(...d[k].map((u, i) => el('li', `${i + 1}. ${u.name}  ${u.score.toLocaleString()} 分`)));
+  }
+}
+
+async function send(action) {
+  const chosen = [...picks].filter(([, v]) => v);
+  const args = action === 'split' ? { ids: chosen.map((c) => c[0]), teamA: chosen.filter((c) => c[1] === 'a').map((c) => c[0]) } : {};
+  $('msg').textContent = '送出中…';
+  const { data, error } = await db.from('commands').insert({ action, args }).select('id').single();
+  if (error) return ($('msg').textContent = '送出失敗:' + error.message);
+  for (let i = 0; i < 12; i++) {
+    await new Promise((r) => setTimeout(r, 1000));
+    const { data: c } = await db.from('commands').select('result').eq('id', data.id).single();
+    if (c?.result) return ($('msg').textContent = c.result);
+  }
+  $('msg').textContent = '機器人沒有回應,確認它在線上。';
+}
+
+document.querySelectorAll('[data-do]').forEach((b) => { b.onclick = () => send(b.dataset.do); });
+$('login').onclick = () => db.auth.signInWithOAuth({ provider: 'discord', options: { redirectTo: location.origin } });
+$('logout').onclick = async () => { await db.auth.signOut(); refresh(); };
+refresh(); setInterval(refresh, 5000);
+</script>
